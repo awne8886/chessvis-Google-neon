@@ -1,0 +1,159 @@
+# ChessVision — Engine, Multi-Threading, NPS & Pondering Optimization Prompt
+
+You are working on **ChessVision** (v2.0.8, Firefox MV2 extension, GPL-3.0), which runs local **AggroChess 4.6.1** (Rust/WASM) and **Stockfish 19** (Emscripten/WASM) against chess.com bots.
+
+**Target environments:**
+- Release Firefox (single-threaded WASM fallback)
+- Firefox Nightly (Desktop & Android) with `dom.postMessage.sharedArrayBuffer.bypassCOOP_COEP.insecure.enabled = true` (full `SharedArrayBuffer` + WASM threads + SIMD128 / Relaxed SIMD)
+
+---
+
+## Hard Constraints
+
+1. **Do NOT read, open, search, or modify `allowed-pages.txt`.**
+2. **Preserve AggroChess's Tal personality — do NOT tone it down:**
+   - Keep `aggression = 220`
+   - Keep `pressure_start = 18`
+   - Keep `sacrifice_bonus = 300`
+   - Keep `swindle = true`
+   - **Allowed & desired tuning:** Lower `tal_look_min_ms` from `4000 ms` to **`1500–2000 ms` when running with 4+ threads**, so that parallelizing Tal's look across workers unlocks deep tactical solving even in fast games.
+3. **Preserve single-threaded search determinism** for all pure speed optimizations (SIMD NNUE, lazy accumulator updates, TT indexing, staged movegen where move order is preserved, `mt.rs` layout, clock checks, compiler flags). Verify with `node tests/bench-engines.js --diff` and `node tests/engine-signature.test.js`.
+4. **Keep threaded AggroChess changes cleanly gated** under `#[cfg(target_feature = "atomics")]` where applicable so `aggrochess.wasm` and `aggrochess-simd.wasm` stay clean.
+5. **Never remove `.slice()` before `TextDecoder.decode()`** on views backed by `SharedArrayBuffer` (Firefox throws `TypeError`).
+6. **Never call `Atomics.wait` / `memory_atomic_wait32` on the extension background/main thread**—workers only.
+7. **Maintain byte-reproducible builds** in `tools/build-aggrochess.sh` / `tools/build-stockfish.sh` and update `engine/NOTICE.txt` (descriptions + SHA-256 hashes) after final rebuilds.
+
+---
+
+## Phase 1: Fix Low-Level Threading, Allocator, Cache-Line & Memory Bottlenecks (`mt.rs`, `web_clock.rs`, `aggro-mt-worker.js`, `background.js`)
+
+Inspect `engine-src/aggrochess/src/mt.rs`, `src/web_clock.rs`, `build.rs`, `engine/aggro-mt-worker.js`, and `background.js`, then apply:
+
+1. **Eliminate `CTL` false sharing (`src/mt.rs`, `aggro-mt-worker.js`, `background.js`)**
+   - Currently `CTL` is row-major `[AtomicI32; CTL_ROWS * MAX_SLOTS]`, packing all 16 slots' `CTL_STOP`, `CTL_RUN`, and `CTL_STATE` onto a single 64-byte cache line per row.
+   - Refactor `CTL` to slot-major 64-byte-aligned structs (`CTL_STRIDE = 16`, `#[repr(C, align(64))] struct SlotCtl([AtomicI32; 16])`), adding rows for `CTL_PONDER`, `CTL_SOFT_MS`, `CTL_HARD_MS`, and a global `NOW_MS: AtomicI32`.
+   - Bump `mt_layout()` version from `1` to `2`, return `CTL_STRIDE` in slot 3 of `LAYOUT`, and update JS `word(row, k)` to `L.version >= 2 ? k * L.ctlRows + row : row * L.maxSlots + k`.
+
+2. **Eliminate `SearchCtx` false sharing (`src/mt.rs`)**
+   - Add `#[repr(C, align(64))]` to `SearchCtx` so helpers reading slot 0's `OWN` via `CUR` never suffer cache-line invalidation from slot 0's hot mutated `#[thread_local]` state (`INFO_LOG`, `HELPERS_USED`, game/IO buffer).
+
+3. **Make helper job handoff lock-free & ARM64-friendly (`src/mt.rs`)**
+   - Replace `JOBS: [Mutex<Option<Job>>; MAX_SLOTS]` with 64-byte-aligned `UnsafeCell<Option<Job>>` (exclusive ownership is already guaranteed by `H_CLAIMED -> H_READY(Release)` and `H_READY(Acquire) -> H_DONE(Release)`).
+   - Switch `Ordering::SeqCst` on helper state transitions to `Ordering::Acquire` / `Ordering::Release` / `AcqRel`.
+   - Change `memory_atomic_notify(ptr, u32::MAX)` to `memory_atomic_notify(ptr, 1)` (at most 1 waiter per slot).
+
+4. **Eliminate `dlmalloc` global allocator contention across threads (`src/mt.rs`, `src/search.rs`)**
+   - On `wasm32 + atomics`, Rust's global allocator uses a single mutex.
+   - Audit `search.rs`, `eval.rs`, and `matesearch.rs` for any heap allocation (`Vec::new`, `Vec::with_capacity`, `Box`, `String`, `format!`) inside alpha-beta, qsearch, or move ordering—replace move lists with stack/pre-allocated fixed arrays (`[Move; 256]` + `len`).
+   - Store each helper's `SearchState`, history/killer tables, PV buffers, and NNUE accumulator stack in a persistent `#[thread_local] RefCell<HelperScratch>` allocated once per slot rather than allocating/dropping them on every `HelperBuilder::spawn` / `join`.
+   - Decay (`>>= 1`) rather than zeroing history tables between consecutive moves of the same game for warmer move ordering.
+
+5. **Cut hot-path stop/clock FFI & `INFO_LOG` overhead (`src/mt.rs`, `src/web_clock.rs`, `aggro-mt-worker.js`)**
+   - Cache the slot's `&'static AtomicI32` stop word + `run_id` inside `SearchState` at search start so checking stop is **1 relaxed atomic load** (instead of TLS lookup + 2 atomic loads in `stop_requested()`).
+   - Check stop/clock strictly on a power-of-2 node mask (`(nodes & 2047) == 0` or `4095`). Only Thread 0 calls `js_now()` (updating shared `NOW_MS`); helpers never cross WASM→JS FFI.
+   - Replace per-move `INFO_LOG` formatting for `firstDepth` with `#[thread_local] static FIRST_DEPTH: Cell<i32>` exported via `mt_first_depth()`; only buffer full `INFO_LOG` strings when `keepLog` is requested.
+   - Add incremental `push_move(uci)` / `pop_move()` exports so ponder candidate scans and sequential moves avoid replaying the full game move history from move 1 on every call.
+
+6. **Right-size stacks, pre-size shared memory & enlarge the shared TT (`build.rs`, `src/mt.rs`, `background.js`, `aggro-mt-worker.js`)**
+   - Measure actual peak stack usage via `mt_stack_scan(k)` across deep searches and Tal's look.
+   - Reduce worker `stackMb` (slots `k > 0`) and slot 0's linker stack (`build.rs`) from `16 MiB` to `2×` measured peak (typically `2–4 MiB`, keeping `mt_stack_ok()` active) to reclaim ~150+ MiB.
+   - Pre-allocate `WebAssembly.Memory` `initial` pages to cover `(base + stacks + target TT + 16 MiB headroom)` to prevent multi-worker `memory.grow()` stalls.
+   - Increase shared TT from the `32 MB` default to `128–256 MB` on desktop and `64 MB` on Android (within `MT_MAX_MEMORY`).
+
+---
+
+## Phase 2: AggroChess NPS & Search-Speed Upgrades (`nnue.rs`, `search.rs`, `eval.rs`, `build-aggrochess.sh`)
+
+1. **Explicit `wasm32::simd128` NNUE kernels + bounds-check elimination (`src/nnue.rs`)**
+   - Upstream AggroChess 4.6.1 only has AVX2 (`x86_64`) intrinsics for its `768 -> 256×2 -> SCReLU -> 8 buckets` NNUE and falls back to scalar on `wasm32`.
+   - Align accumulators (`#[repr(align(16))]`) and use fixed `[i16; 256]` arrays / `chunks_exact(8)` so LLVM emits zero bounds checks.
+   - Implement `#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]` kernels for:
+     - Incremental `add_feature`, `sub_feature`, and fused `sub + add` updates (`v128_load`, `i16x8_sub`, `i16x8_add`, `v128_store`).
+     - Bit-exact SCReLU output dot product (`i16x8_max`, `i16x8_min`, and either `i32x4_dot_i16x8(i16x8_mul(c, w), c)` if `QA * max(|w|) <= 32767`, or overflow-free `i32x4_extmul_{low,high}_i16x8(c, c)` × `i32x4_extend_{low,high}_i16x8(w)`).
+
+2. **Lazy NNUE accumulator updates + Finny tables (`src/nnue.rs`, `src/search.rs`)**
+   - Defer applying accumulator deltas inside `make_move` (store dirty move/feature indices on the ply stack) until `eval()` is actually called, skipping updates on the ~40–60% of nodes cut off by TT hits or pruning.
+   - If king moves trigger full refreshes, add a small king-bucket Finny cache to diff only changed pieces instead of refreshing all 32 pieces.
+   - Verify bit-exact node count (`bench` = `170599` for v4.6.1) and `tests/bench-engines.js --diff`.
+
+3. **Fast TT indexing & lock-free 4-way buckets (`src/search.rs`)**
+   - Replace any `hash % len` (`i64.rem_u` is ~20–40 cycles in WASM) with power-of-2 bitmask indexing (`(hash as usize) & mask`) or Lemire's fast-range `((hash as u128 * len as u128) >> 64) as usize`.
+   - Ensure lock-free XOR-keyed `AtomicU64` entries in 64-byte-aligned 4-way buckets using `Ordering::Relaxed`, preserving v4.5.0's `pruned` flag protection (unpruned nodes never trust pruned bounds; shallower pruned entries never overwrite deeper unpruned entries).
+
+4. **Staged move generation & minimal board copies (`src/search.rs`)**
+   - Avoid generating and scoring quiet moves when the TT move or winning captures cause an immediate beta cutoff (~65–80% of cut-nodes): `TT move -> captures/promotions -> killers/countermove -> quiets`.
+   - Keep a pre-allocated `[Board; MAX_PLY]` stack in `SearchState` and use `play_unchecked` (never `play` in search).
+
+5. **Tighten Cargo & Binaryen build pipeline (`Cargo.toml`, `tools/build-aggrochess.sh`)**
+   - Verify `[profile.release]` uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` (verify `-Z build-std` also receives `lto = "fat"`).
+   - Benchmark `wasm-opt -O4 --converge` vs `-O3` on `tests/bench-engines.js`; adopt if faster and deterministic.
+   - Optionally add a `+relaxed-simd` target (`aggrochess-mt-rsimd.wasm` with `--enable-relaxed-simd`) behind ChessVision's existing relaxed-SIMD probe if it shows measurable NPS gains.
+
+---
+
+## Phase 3: AggroChess Multi-Threading Depth & Pondering Upgrades (`search.rs`, `matesearch.rs`, `mt.rs`, `background.js`)
+
+Keep `aggression = 220`, `pressure_start = 18`, `sacrifice_bonus = 300`, and `swindle = true` throughout:
+
+1. **Zero-restart Ponder Promotion (`ponderhit`) on Slot 0 + Ponder TT Priority**
+   - Currently ponder workers (slots 7–13) are stopped when the opponent moves and slot 0 restarts from depth 1, losing warm killer/history tables and half-completed iterations—and up to 7 ponder slots thrash a shared TT at equal age.
+   - **Upgrade:**
+     - Ponder the **#1 expected reply directly on slot 0** (with `1–3` or all Lazy SMP helpers) using `CTL_PONDER[0] = 1`.
+     - **On Ponder Hit:** `background.js` stops backup ponder slots, writes `CTL_SOFT_MS[0]` and `CTL_HARD_MS[0]`, and atomically clears `CTL_PONDER[0] = 0`—slot 0 + helpers continue seamlessly without losing search state, returning immediately if depth/margin is already sufficient.
+     - **On Ponder Miss:** `background.js` writes `CTL_STOP[0]` and starts slot 0 on the played move (warmed in TT by backup ponder slots).
+     - Cap concurrent backup ponder slots to available physical cores (e.g., 1–2 backup slots on 4 cores, 2–3 on 8 cores) and store secondary ponder TT entries with lower eviction priority (`depth.saturating_sub(2)` or `age - 1`) so low-probability replies never evict Reply #1's deep tree.
+
+2. **Parallelize AggroChess specialist root looks via `HelperBuilder`**
+   - Upstream runs **Tal's look**, **Rescue look**, **Swindle reply checks**, and **Mate prover** sequentially on slot 0 while helpers sit parked.
+   - Dispatch candidate root moves across parked helpers via `Arc<Vec<Move>>` + `Arc<AtomicUsize>` work-stealing cursor using `HelperBuilder::new().spawn(...)`, writing into a shared per-candidate result slice.
+   - Keep helpers parked during any forcing-line priming phase (preserving v4.5.0's Plaskett fix).
+   - **Lower `tal_look_min_ms` from `4000 ms` to `1500–2000 ms` when running with 4+ threads** so parallelizing Tal's look unlocks deep tactical solving even in fast games—and parallelize Swindle reply checks so keeping `swindle = true` finishes 3–4× faster.
+
+3. **Thread-Diverse Lazy SMP + Best-Thread Voting (`src/search.rs`)**
+   - Add Stockfish-style helper diversity (skip depths `(depth + tid) % 2 == 0` at `depth > 4`, varied aspiration deltas, LMR offsets by `tid % 4`).
+   - Record `(best_move, best_score, completed_depth)` per thread before `join()` and pick the winning move via weighted voting `(score - min_score + 14) * completed_depth`, letting shorter forced mates (`score > 29000`) win immediately and preserving AggroChess's sacrifice / Tal-mode selection rules.
+
+---
+
+## Phase 4: Stockfish 19 WASM & Overall Extension Performance
+
+1. **Stockfish 19 WASM build & runtime (`tools/build-stockfish.sh`, `engine/sf-worker.js`, `background.js`)**
+   - Test LLVM PGO (`bench` profile), `-flto`, `wasm-opt -O4 --converge`, and `-sPTHREAD_POOL_SIZE` (for `stockfish-19-lite*.js` threaded builds) to eliminate thread-spawn latency and boost NPS.
+   - Never send `ucinewgame` or `Clear Hash` between moves of the same game; avoid redundant `setoption` / blocking `isready` round-trips before every `go`.
+   - Always send true UCI `ponderhit` on ponder hits (never `stop` + restart).
+   - Scale `Hash` by device class (`128–256 MB` desktop, `32–64 MB` Android) and cap Android default threads to performance cores (`2–4`) to avoid ARM big.LITTLE contention and thermal throttling.
+   - Ensure inactive engine workers (Stockfish vs. AggroChess) are fully idle so they never compete for CPU cores or L3 cache.
+   - Optionally support loading/caching a larger/full Stockfish 19 `.nnue` network in IndexedDB/OPFS via `EvalFile` alongside the bundled lite net.
+
+2. **Move quality & time management (both engines)**
+   - **Keep AggroChess defaults intact:** `aggression = 220`, `pressure_start = 18`, `sacrifice_bonus = 300`, `swindle = true`, and `tal_look_min_ms = 1500–2000` (with 4+ threads).
+   - **Optional opt-in Hybrid "Sound Tal" mode:** Let AggroChess propose top 1–3 candidates under its full Tal personality, run a fast 50–150 ms Stockfish check, and play AggroChess's move unless Stockfish flags an outright losing blunder beyond a user-configured tolerance.
+   - **Dynamic time management:** Prefer `think_clock(soft, hard)` / UCI `wtime`/`btime`/`winc`/`binc`; return immediately on single legal / forced recaptures, stop early on stable high-margin PVs, and extend on fail-lows or PV instability.
+   - **Opening book & endgames:** Query a Polyglot `.bin` book before invoking either engine (0 ms openings + sharp gambit repertoire option for AggroChess); optionally add 3–5 piece Syzygy tablebases (`--keep-syzygy` + OPFS/IndexedDB cache).
+
+3. **Extension & IPC latency (`background.js`, `content.js`, `boardstate.js`, `sf-worker.js`)**
+   - Pre-compile `.wasm` once with `WebAssembly.compileStreaming` and reuse the `WebAssembly.Module` across worker spawns/restarts.
+   - Throttle/coalesce UCI `info` lines inside workers (emit only on depth change, PV change, or every 100–150 ms as compact numeric objects).
+   - Use persistent `browser.runtime.connect()` ports and a narrow `MutationObserver` in `boardstate.js` for `<5 ms` move detection.
+   - On release Firefox (no `SharedArrayBuffer`), support multi-worker speculative pondering across 2–3 isolated single-threaded workers covering top opponent replies.
+
+---
+
+## Phase 5: Verification & Benchmarking Workflow
+
+Implement **one phase at a time**, benchmarking before and after every change:
+
+1. **Determinism & signatures (after Phase 1 & Phase 2):**
+   - `tools/build-aggrochess.sh`
+   - `node tests/bench-engines.js --diff OLD.wasm NEW.wasm` (must remain bit-exact for pure speed changes)
+   - `node tests/engine-signature.test.js`
+2. **NPS, depth & tactical solving (after Phase 2 & Phase 3):**
+   - Measure single-thread & multi-thread NPS + time-to-depth at 1, 2, 4, and 7 threads.
+   - Run `node tests/bench-solve.js` on `tests/fixtures/aggrochess-4.6.1/{famous,puzzles,puzzles_extra}.epd` (including `1500–2000 ms` with 4+ threads for Tal's look & Plaskett's Puzzle).
+   - Confirm active personality values (`aggression = 220`, `pressure_start = 18`, `sacrifice_bonus = 300`, `swindle = true`, `tal_look_min_ms = 1500–2000` on 4+ threads).
+   - Check `stats`: `mt_stack_ok() === 1`, record `mt_stack_scan(k)` peak bytes per slot, verify `helpersUsed` / `helpersParked`, and compare `ponderstats.js` `firstDepth`, ponder hit rate, and zero-restart `ponderhit` latency.
+3. **Runtime sanity (Desktop + Android Firefox Nightly):**
+   - Verify zero SharedArrayBuffer traps, flat `mt_memory_bytes` (no leaks/unexpected `memory.grow`), instant `stop` responsiveness, and sustained NPS over multi-minute play.
+4. **Update `engine/NOTICE.txt`** with final build notes and `sha256sum` values.
+
+Start by inspecting the relevant files in the repository, summarizing what is already implemented vs. missing for Phase 1, and proposing a clean, minimal diff before editing.

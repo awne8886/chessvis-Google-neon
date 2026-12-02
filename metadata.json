@@ -1,0 +1,5 @@
+{
+  "name": "ChessVision",
+  "description": "Auto-plays chess against chess.com bots using local Stockfish or the Tal-style AggroChess engine, with an on-page control panel.",
+  "requestFramePermissions": []
+}

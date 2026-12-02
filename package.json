@@ -1,0 +1,13 @@
+{
+  "name": "chessvision",
+  "version": "2.0.8",
+  "private": true,
+  "description": "Auto-plays chess against chess.com bots using local Stockfish or the Tal-style AggroChess engine, with an on-page control panel.",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "build": "node --check server.js",
+    "lint": "node --check server.js && node --check settings.js && node --check background.js && node --check content.js && node --check overlay.js",
+    "test": "bash -c 'for t in tests/*.test.js; do node \"$t\" || exit 1; done'"
+  }
+}

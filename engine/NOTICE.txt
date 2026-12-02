@@ -1,0 +1,129 @@
+Third-party components in engine/ and how they are licensed.
+This file records sources and licences as understood by the project author. It is not legal advice.
+
+engine/stockfish-19-asm.js  - Stockfish, GPL-3.0 (https://stockfishchess.org). Since 1.6.0 only the fallback engine.
+engine/aggro-worker.js      - worker wrapper supplied with AggroChess, GPL-3.0 (changed by ChessVision)
+engine/aggro-mt-worker.js   - 2.0.7: ChessVision's worker for the threaded AggroChess build (GPL-3.0, see LICENSE)
+
+AggroChess 4.6.1, GPL-3.0, (c) Rinarto Gibson (https://github.com/PhelRin/AggroChess)
+engine/aggrochess.wasm      - plain WebAssembly build
+engine/aggrochess-simd.wasm - the same engine built with simd128 (chosen when WebAssembly.validate accepts SIMD)
+                              Source: engine-src/aggrochess/ in this repository (not loaded at runtime) = AggroChess
+                              v4.6.1 (commit 4d7692e955b677e7b3f6ec7a457598c2311685fe, tag v4.6.1) + the web wrapper
+                              (src/lib.rs, src/web_clock.rs; reconstructed in 2.0.2 from the 2.0.0 binaries, see
+                              engine-src/aggrochess/README.md) + ChessVision's changes (engine-src/aggrochess/upstream.diff).
+                              Build: tools/build-aggrochess.sh (Rust 1.100.0, cargo --locked, wasm32-unknown-unknown;
+                              the SIMD build with RUSTFLAGS="-C target-feature=+simd128"; then wasm-opt -O3 from binaryen
+                              version_132, Apache-2.0, a build tool only). The build is byte-reproducible.
+                              Dependencies (crates.io, compiled in): cozy-chess 0.3.4 and cozy-chess-types 0.2.2 (MIT),
+                              polyglot-book-rs 0.1.0 (MIT OR Apache-2.0).
+                              2.0.8: src/lib.rs adds the run-time option exports (set_option, get_option, reset_options,
+                              list_options; ChessVision's own code, GPL-3.0); the search code and every compiled-in default
+                              are unchanged (tests/bench-engines.js --diff against 2.0.7: identical).
+                              engine/aggrochess.wasm      sha256 5dab4c913ffe20ba629d5528375d31b6f8a0d28414c0f93e60cd17a5c6856011
+                              engine/aggrochess-simd.wasm sha256 75dc2186bed7aa826154ef878be8d4c5cf6e7ef00625c21e4d84fb96fc571279
+                              (2.0.8: cb2996e3212b3e6bf478ddfac1d10682a25f61f6edb32343266fe648442ddd80,
+                                      79efdc42d4d554d544b11cc764e2ac93d021b3eb4922698a03fe6b495220db0e;
+                               2.0.7: 7207bed530c6aac1dc2d6b591fe9c899f9978e1f81fc977598a981c073df967a,
+                                      bf5d7821d6f02576d99229f847e434b33dd5025264c1410235bd75aec2b9053d)
+engine/aggrochess-mt-simd.wasm - 2.0.7: the same engine (AggroChess 4.6.1 + the same wrapper and changes, GPL-3.0) built for
+                              threads: several instances on one shared WebAssembly.Memory (Lazy SMP helpers, ponder instances
+                              on the main search's hash table). Source: the same engine-src/aggrochess/, plus src/mt.rs (written
+                              for ChessVision, GPL-3.0); every change for it is behind cfg(target_feature = "atomics"), so the
+                              two files above are unchanged. Used only when SharedArrayBuffer is available in the background page.
+                              Build: tools/build-aggrochess.sh (Rust nightly-2026-11-20 = rustc 1.102.0-nightly 6905905bb with
+                              rust-src, cargo --locked -Z build-std=std,panic_abort, wasm32-unknown-unknown, RUSTFLAGS
+                              -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128 and the link args
+                              --shared-memory --import-memory --max-memory=2147483648 --export=__wasm_init_tls --export=__tls_size
+                              --export=__tls_align --export=__stack_pointer --export=__tls_base; then wasm-opt -O3 --enable-threads
+                              --enable-simd + the feature set above, binaryen version_132). Byte-reproducible (two clean builds).
+                              The Rust standard library (MIT OR Apache-2.0) is compiled in, as in the other builds.
+                              engine/aggrochess-mt-simd.wasm sha256 80878812b38223e60e65bac260f686474d62f19303c31303d678ba4f9ba70863
+                              (2.0.8: 2b9afca450641d9ddbef35d810707f6aab16806c86304f5bf12819daa08fe094; 2.0.7: 1c0878e6e2f2c39c8cc87e4cf0e4501b9381f801a5a3ce27e04b5b59a3a28187;
+                               Phases 1-3: Layout v2 64-byte-aligned slot control words, 2 MiB threaded stacks, lock-free job handoff,
+                               thread-local Searcher table reuse, lazy NNUE accumulator updates, MaybeUninit MoveList, incremental push_move/pop_move,
+                               zero-restart slot 0 ponderhit, lower backup-ponder TT eviction priority, thread-diverse Lazy SMP + best-thread voting,
+                               parallel Rescue/Tal's look/Swindle sub-searches, dynamic 1800 ms deep/Tal threshold on 4+ threads)
+
+Test positions (not shipped; tests/fixtures/aggrochess-4.6.1/): famous.epd, puzzles.epd and puzzles_extra.epd from
+AggroChess v4.6.1 (tag v4.6.1, tests/), GPL-3.0, (c) Rinarto Gibson, copied unchanged for tests/bench-solve.js (2.0.8).
+
+Stockfish.js 19, WebAssembly lite single-thread build (added in 1.6.0)
+engine/stockfish-19-lite-single.js    - loader/worker, Stockfish.js 19 (c) 2026 Chess.com, LLC, GPL-3.0
+engine/stockfish-19-lite-single.wasm  - the engine itself (lite NNUE net, single thread, about 1.8 MB), GPL-3.0
+                              Stockfish.js: Nathan Rugg (https://github.com/nmrugg/stockfish.js), based on Stockfish
+                              (c) T. Romstad, M. Costalba, J. Kiiski, G. Linscott and other contributors
+                              (https://github.com/official-stockfish/Stockfish). Stockfish 19 lite nets: sscg13
+                              (https://github.com/sscg13/Stockfish/tree/sf19-1mb).
+                              Licence text: Copying.txt in the package (GPL-3.0); see LICENSE here for the GPL-3.0 text.
+                              Both files were taken unmodified from the npm package "stockfish" 19.0.1, directory bin/:
+                              https://registry.npmjs.org/stockfish/-/stockfish-19.0.1.tgz
+                              (tarball sha256 c3695e2a3afbc61c6439c689cb8b95cec4627bcda407193f6b7c3a5702fac839)
+                              bin/stockfish-19-lite-single.js   sha256 ccb130d7ff29408531c47d859a49f91d59d4f482d05a53eb1a3231a4f624c91a
+                              bin/stockfish-19-lite-single.wasm sha256 ee4f115bdb2d32cadf96cada104a05b5ec257d7ad6f57582190b49bc71f096de
+                              The same release is published at
+                              https://github.com/nmrugg/stockfish.js/releases/tag/v19.0.1 (same file names).
+                              engine/stockfish-19-asm.js is byte-identical to bin/stockfish-19-asm.js of that package
+                              (sha256 c07dad9a00a89f4b1dcba3971d58d8078715556eac0212368e4aab510e1e27c9).
+                              2.0.2: both files are reproduced byte for byte from source by tools/build-stockfish.sh
+                              (stockfish.js v19.0.1, emsdk 6.0.9, `node build.js --lite --single-threaded --no-split`).
+engine/stockfish-19-lite-single-rsimd.js    - 2.0.2: the same engine (Stockfish.js 19.0.1, lite net, single thread, GPL-3.0)
+engine/stockfish-19-lite-single-rsimd.wasm    built with WebAssembly relaxed SIMD; used when the browser validates a relaxed
+                              SIMD probe module, else the files above. Built by tools/build-stockfish.sh from
+                              https://github.com/nmrugg/stockfish.js tag v19.0.1 (commit 0d5dd7944f88c817c07a26bc4fb1905d5f9c46d6)
+                              with emsdk 6.0.9 and terser 5.51.2; the only change is a 6-line switch in
+                              src/emscripten/wasm-makefile.mk (RELAXED_SIMD=yes adds -mrelaxed-simd at compile and link
+                              time, written for ChessVision, GPL-3.0). The relaxed dot product it enables is Stockfish's own
+                              code (src/nnue/simd.h, GPL-3.0). No lichess / AGPL code is used.
+                              engine/stockfish-19-lite-single-rsimd.js   sha256 0212ceb41bfd67782f72f8e7ae2afc0cb4ee99856a3c41bd3ba2df4461a5501a
+                              engine/stockfish-19-lite-single-rsimd.wasm sha256 744ae23293592254667b4b4fe2d5eae17319945ee06c51e364792b524880e6e7
+engine/stockfish-19-lite.js    - 2.0.0: the multi-threaded lite build of the same package (Stockfish.js 19.0.1, lite net,
+engine/stockfish-19-lite.wasm    GPL-3.0), used only for the main worker when the setting sfThreads is above 1 AND the runtime
+                              test of SharedArrayBuffer / Atomics / shared memory passes (it fails in release Firefox's
+                              extension background page: no cross-origin isolation; then the single-thread files above are
+                              used; 2.0.6: it passes on Firefox Nightly with the pref named below).
+                              Both files were taken unmodified from the same npm package "stockfish" 19.0.1 (tarball sha256
+                              above), directory bin/; checked byte for byte against that tarball in 2.0.3:
+                              engine/stockfish-19-lite.js   sha256 dac939ff529668e0168b2f615145ec18b029b753deb6963fd7319d788f964333
+                              engine/stockfish-19-lite.wasm sha256 ddf06cdaf0b8e35c11b40530e44db96c2a99c9029c8d621dd9fca97e4872770c
+                              2.0.6: both files are reproduced byte for byte from source by tools/build-stockfish.sh
+                              (stockfish.js v19.0.1, emsdk 6.0.9, `node build.js --lite --no-split`). 2.0.6: they run in
+                              Firefox Nightly with dom.postMessage.sharedArrayBuffer.bypassCOOP_COEP.insecure.enabled
+                              (seen on Android by the owner with 2.0.5); release Firefox still has no SharedArrayBuffer there.
+engine/stockfish-19-lite-rsimd.js    - 2.0.6: the same threaded engine (Stockfish.js 19.0.1, lite net, pthreads, GPL-3.0)
+engine/stockfish-19-lite-rsimd.wasm    built with WebAssembly relaxed SIMD; for the main worker with sfThreads above 1, tried
+                              before the npm threaded files above when the browser validates the relaxed SIMD probe (any
+                              failure falls back to them). Built by tools/build-stockfish.sh from the same source and
+                              toolchain as the single-thread relaxed build (stockfish.js tag v19.0.1, commit
+                              0d5dd7944f88c817c07a26bc4fb1905d5f9c46d6, emsdk 6.0.9, terser 5.51.2, the same 6-line
+                              RELAXED_SIMD switch), flags `node build.js --lite --no-split` with RELAXED_SIMD=yes; the plain
+                              threaded build of the same run reproduces engine/stockfish-19-lite.{js,wasm} byte for byte. The
+                              loader differs from engine/stockfish-19-lite.js only in the .wasm size it reports for progress.
+                              48 relaxed dot instructions (byte scan). No lichess / AGPL code is used.
+                              engine/stockfish-19-lite-rsimd.js   sha256 4c2428cf08cd11fecec981193e5eb27cf0b449a3bab7ce9ea07a69af96e99ab9
+                              engine/stockfish-19-lite-rsimd.wasm sha256 58d38e98bf4b41f51e3c7f495a7faeb73a8608d216903f0e3abbd2223fdef4fd
+engine/sf-worker.js           - 2.0.2: ChessVision's own worker wrapper for the Stockfish builds (GPL-3.0, see LICENSE).
+
+Maia-3 (added in 1.3.0; REMOVED in 1.7.8 - none of the files below is shipped any more, the entries are kept for the record)
+engine/maia3-23m.fp16.onnx  - Maia-3 23M network weights, exported to ONNX (fp16).
+                              Model: Maia-3 by the CSSLab (University of Toronto), AGPL-3.0
+                              (https://github.com/CSSLab/maia3 - its LICENSE file is the GNU AGPL v3;
+                              Hugging Face: UofTCSSLab/Maia3-23M).
+                              Paper: "Chessformer: A Unified Architecture for Chess Modeling",
+                              Monroe, Eilender, Chalmers, Tang, Anderson, ICLR 2026.
+                              The ONNX/fp16 export is a third-party conversion by "bqrio", AGPL-3.0
+                              (the exact download URL was not recorded in the project files - add it here).
+                              The file is stored in the repository (46 MB).
+maia.js                     - JavaScript port of the Maia-3 board tokenizer, move vocabulary and move
+                              mirroring from CSSLab/maia3 (maia3/dataset.py, maia3/utils.py), AGPL-3.0.
+                              The file is distributed here under the project's licence terms for ported
+                              AGPL-3.0 code; keep this attribution.
+
+engine/ort.wasm.min.js, engine/ort-wasm-simd-threaded.mjs, engine/ort-wasm-simd-threaded.wasm   (REMOVED in 1.7.8 with Maia-3)
+                            - onnxruntime-web 1.31.1, MIT (https://github.com/microsoft/onnxruntime,
+                              Copyright (c) Microsoft Corporation). All three files must come from the
+                              same version.
+
+Combining: the extension's own code is GPL-3.0 (see LICENSE). GPL-3.0 and AGPL-3.0 code may be combined
+(GPL-3.0 section 13 / AGPL-3.0 section 13); the AGPL-3.0 parts keep their own terms, including the
+requirement to offer corresponding source. MIT code is compatible with both.

@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChessVision — Local Engine Preview</title>
+  <meta name="description" content="Auto-plays chess against chess.com bots using local Stockfish or the Tal-style AggroChess engine, with an on-page control panel.">
+  <meta property="og:title" content="ChessVision">
+  <meta property="og:description" content="Auto-plays chess against chess.com bots using local Stockfish or the Tal-style AggroChess engine, with an on-page control panel.">
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --card: #171a23; --border: #262b38; --text: #e6e9f2; --muted: #9aa3b2; --accent: #5b8cff; --ok: #34d399; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 24px; line-height: 1.5; }
+    .wrap { max-width: 920px; margin: 0 auto; display: grid; gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    p { margin: 0; color: var(--muted); font-size: 14px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+    label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+    input, select, button { font: inherit; font-size: 14px; border-radius: 6px; border: 1px solid var(--border); background: #0d1016; color: var(--text); padding: 8px 10px; }
+    input[type="text"] { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+    button { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #1e2433; border-color: var(--border); color: var(--text); font-weight: 500; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    pre { margin: 12px 0 0; padding: 12px; background: #0a0c11; border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; font-size: 13px; min-height: 88px; }
+    .meta { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin-top: 8px; }
+    .meta b { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>ChessVision v2.0.8</h1>
+      <p>Firefox MV2 extension with local WebAssembly AggroChess 4.6.1 and Stockfish 19 engines. Use this preview to test the bundled WebAssembly engines directly in your browser.</p>
+      <div class="meta">
+        <span>SharedArrayBuffer: <b id="sab">checking…</b></span>
+        <span>WASM SIMD: <b id="simd">checking…</b></span>
+        <span>Relaxed SIMD: <b id="rsimd">checking…</b></span>
+        <span>CPU Cores: <b id="cores">…</b></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Local Engine Workbench</h2>
+      <label style="width: 100%;">
+        Position FEN
+        <input id="fen" type="text" value="r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1">
+      </label>
+      <div class="row">
+        <button class="secondary" type="button" data-fen="r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1">Kiwipete</button>
+        <button class="secondary" type="button" data-fen="r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7">Italian</button>
+        <button class="secondary" type="button" data-fen="r1b2rk1/2q1bppp/p2ppn2/1p6/3BPP2/2NB1Q2/PPP3PP/R4RK1 w - - 0 14">Sicilian</button>
+      </div>
+      <div class="row">
+        <label>
+          Engine
+          <select id="engine">
+            <option value="aggro">AggroChess 4.6.1 (WASM)</option>
+            <option value="sf">Stockfish 19 Lite (WASM)</option>
+          </select>
+        </label>
+        <label>
+          Think time (ms)
+          <input id="ms" type="number" min="50" max="10000" step="50" value="500" style="width: 120px;">
+        </label>
+        <button id="runBtn" type="button" style="align-self: flex-end;">Run Search</button>
+      </div>
+      <pre id="out">Ready. Click "Run Search" to run a local WebAssembly engine in a Web Worker.</pre>
+    </div>
+  </div>
+
+  <script src="settings.js"></script>
+  <script src="chessmini.js"></script>
+  <script>
+    (function () {
+      const SIMD_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]);
+      const RSIMD_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,16,1,14,0,65,0,253,15,65,0,253,15,65,0,253,15,253,147,2,11]);
+      const simdOk = typeof WebAssembly !== 'undefined' && WebAssembly.validate(SIMD_PROBE);
+      const rsimdOk = typeof WebAssembly !== 'undefined' && WebAssembly.validate(RSIMD_PROBE);
+      const sabOk = typeof SharedArrayBuffer !== 'undefined' && typeof Atomics !== 'undefined';
+
+      document.getElementById('sab').textContent = sabOk ? 'available' : 'unavailable';
+      document.getElementById('simd').textContent = simdOk ? 'supported' : 'no';
+      document.getElementById('rsimd').textContent = rsimdOk ? 'supported' : 'no';
+      document.getElementById('cores').textContent = String(navigator.hardwareConcurrency || '?');
+
+      const fenEl = document.getElementById('fen');
+      const engineEl = document.getElementById('engine');
+      const msEl = document.getElementById('ms');
+      const outEl = document.getElementById('out');
+      const runBtn = document.getElementById('runBtn');
+
+      document.querySelectorAll('[data-fen]').forEach((btn) => {
+        btn.addEventListener('click', () => { fenEl.value = btn.getAttribute('data-fen'); });
+      });
+
+      let aggroWorker = null;
+      let aggroReady = null;
+      let seq = 0;
+
+      function getAggro() {
+        if (aggroReady) return aggroReady;
+        aggroReady = new Promise(async (resolve, reject) => {
+          try {
+            const wasmFile = simdOk ? 'engine/aggrochess-simd.wasm' : 'engine/aggrochess.wasm';
+            const resp = await fetch(wasmFile);
+            const module = await WebAssembly.compile(await resp.arrayBuffer());
+            aggroWorker = new Worker('engine/aggro-worker.js');
+            aggroWorker.onmessage = (e) => {
+              if (e.data && e.data.type === 'ready') resolve(aggroWorker);
+              else if (e.data && e.data.type === 'error') reject(new Error(e.data.message || 'AggroChess error'));
+            };
+            aggroWorker.onerror = (e) => reject(new Error(e.message || 'Worker error'));
+            aggroWorker.postMessage({ type: 'init', module, ttMb: 32 });
+          } catch (err) {
+            aggroReady = null;
+            reject(err);
+          }
+        });
+        return aggroReady;
+      }
+
+      async function runAggro(fen, ms) {
+        const w = await getAggro();
+        return new Promise((resolve, reject) => {
+          const id = ++seq;
+          const onMsg = (e) => {
+            const m = e.data;
+            if (!m || m.id !== id) return;
+            w.removeEventListener('message', onMsg);
+            if (m.type === 'error') reject(new Error(m.message));
+            else resolve(m);
+          };
+          w.addEventListener('message', onMsg);
+          w.postMessage({ type: 'think', id, fen, moves: [], ms });
+        });
+      }
+
+      async function runStockfish(fen, ms) {
+        const loader = rsimdOk ? 'stockfish-19-lite-single-rsimd.js' : 'stockfish-19-lite-single.js';
+        const wasm = loader.replace(/\.js$/, '.wasm');
+        const wasmUrl = new URL('engine/' + wasm, location.href).href;
+        const w = new Worker('engine/sf-worker.js#' + encodeURIComponent(wasmUrl) + ',worker');
+        const resp = await fetch('engine/' + wasm);
+        const module = await WebAssembly.compile(await resp.arrayBuffer());
+        return new Promise((resolve, reject) => {
+          let lastInfo = '';
+          w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'Stockfish worker error')); };
+          w.onmessage = (e) => {
+            const line = String(e.data || '');
+            if (line === 'uciok') {
+              w.postMessage('isready');
+            } else if (line === 'readyok') {
+              w.postMessage('position fen ' + fen);
+              w.postMessage('go movetime ' + ms);
+            } else if (line.startsWith('info depth')) {
+              lastInfo = line;
+            } else if (line.startsWith('bestmove ')) {
+              w.terminate();
+              resolve({ bestmove: line, lastInfo });
+            }
+          };
+          w.postMessage({ type: 'sfinit', module, loader });
+          w.postMessage('uci');
+        });
+      }
+
+      runBtn.addEventListener('click', async () => {
+        const fen = fenEl.value.trim();
+        const ms = Math.max(50, Math.min(10000, Number(msEl.value) || 500));
+        runBtn.disabled = true;
+        outEl.textContent = 'Searching…';
+        const t0 = performance.now();
+        try {
+          if (engineEl.value === 'aggro') {
+            const r = await runAggro(fen, ms);
+            const dt = Math.round(performance.now() - t0);
+            outEl.textContent = [
+              'Engine: AggroChess 4.6.1 (' + (simdOk ? 'SIMD' : 'plain') + ')',
+              'Best move: ' + r.uci + (r.san ? ' (' + r.san + ')' : ''),
+              'Depth: ' + r.depth + '   Score: ' + r.score + (r.sacrifice ? '   [SACRIFICE]' : ''),
+              'Elapsed: ' + dt + ' ms',
+            ].join('\n');
+          } else {
+            const r = await runStockfish(fen, ms);
+            const dt = Math.round(performance.now() - t0);
+            outEl.textContent = [
+              'Engine: Stockfish 19 Lite (' + (rsimdOk ? 'Relaxed SIMD' : 'SIMD') + ')',
+              r.bestmove,
+              r.lastInfo,
+              'Elapsed: ' + dt + ' ms',
+            ].join('\n');
+          }
+        } catch (err) {
+          outEl.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+        } finally {
+          runBtn.disabled = false;
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
